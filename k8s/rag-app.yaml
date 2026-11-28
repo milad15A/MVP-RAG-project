@@ -16,11 +16,23 @@ spec:
     spec:
       containers:
         - name: rag-app
-          image: reg.entekhabgroup.com/mlops-project/rag-app:latest
+          image: reg.entekhabgroup.com/mlops-project/rag-app:v2
           imagePullPolicy:  Always
           env:
-            - name: QDRANT_URL
-              value: "http://qdrant.platform.svc.cluster.local:6333"
+          - name: QDRANT_URL
+            value: "http://qdrant.platform.svc.cluster.local:6333"
+
+          - name: LITELLM_API_BASE
+            value: "http://litellm.platform.svc.cluster.local:4000"
+
+          - name: ROUTER_MODEL
+            value: "qwen-local"
+
+          - name: LITELLM_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: litellm-app-secret
+                key: LITELLM_API_KEY
           ports:
             - containerPort: 8000
           volumeMounts:

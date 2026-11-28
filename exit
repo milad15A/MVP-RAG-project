@@ -1,0 +1,35 @@
+[33mcommit 975f17bde20f093ab70b4b0857e0a8e7b8811151[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;31morigin/main[m[33m, [m[1;31morigin/HEAD[m[33m)[m
+Author: Milad Ataei <14031197@entekhab.local>
+Date:   Wed Oct 28 15:51:17 2026 +0330
+
+    adding harbor tag to rag-app.yaml
+
+[33mcommit b7e388c3b141bde898dc7d896fb5512757c5a346[m
+Author: Milad Ataei <miladataei1993@yahoo.com>
+Date:   Sun Oct 18 11:07:41 2026 +0330
+
+    modifying rag-app in container
+
+[33mcommit 3d9e3f249d1b10fcfb7a4b475a157caefe7946aa[m
+Author: Milad Ataei <miladataei1993@yahoo.com>
+Date:   Sat Oct 17 12:25:41 2026 +0330
+
+    Add CI workflow for linting
+
+[33mcommit 38e897d2a2853eccd3e8c54e1c5703b194e068a0[m
+Author: Carlos Diaz <carlosdiaz@Carloss-MacBook-Pro.local>
+Date:   Thu Jun 25 11:06:12 2026 -0700
+
+    Pushing code for UI representation
+
+[33mcommit 94b4f71ac54c738c3792d24993edf782c0db71df[m
+Author: Carlos Diaz <carlosdiaz@Carloss-MacBook-Pro.local>
+Date:   Fri May 22 15:16:08 2026 -0700
+
+    Adding minor changes to README and main.html
+
+[33mcommit bb09a336303951b3bb66ac12dbc4e0feba85a548[m
+Author: Carlos Diaz <carlosdiaz@Carloss-MacBook-Pro.local>
+Date:   Thu Apr 9 12:57:11 2026 -0700
+
+    Add minimal FastAPI + Qdrant RAG teaching project
