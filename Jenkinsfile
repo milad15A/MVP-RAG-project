@@ -8,6 +8,14 @@ pipeline {
         timestamps()
     }
 
+    parameters {
+        booleanParam(
+            name: 'RUN_QUALITY_CHECKS',
+            defaultValue: true,
+            description: 'Run Ruff code quality checks?'
+        )
+}
+
     stages {
 
         stage('Checkout') {
@@ -51,7 +59,13 @@ pipeline {
             }
         }
 
-        stage('Code Quality Check') {
+       stage('Code Quality Check') {
+            when {
+                expression {
+                    params.RUN_QUALITY_CHECKS
+                }
+            }
+
             steps {
                 sh '''
                     .venv/bin/ruff check .
