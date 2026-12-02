@@ -14,7 +14,7 @@ pipeline {
             defaultValue: true,
             description: 'Run Ruff code quality checks?'
         )
-}
+    }
 
     stages {
 
@@ -45,7 +45,6 @@ pipeline {
             steps {
                 sh '''
                     python3 -m venv .venv
-
                     .venv/bin/python -m pip install --upgrade pip
                 '''
             }
@@ -59,7 +58,7 @@ pipeline {
             }
         }
 
-       stage('Code Quality Check') {
+        stage('Code Quality Check') {
             when {
                 expression {
                     params.RUN_QUALITY_CHECKS
@@ -72,7 +71,7 @@ pipeline {
                 '''
             }
         }
-    
+
         stage('Shell Practice') {
             steps {
                 sh '''
@@ -93,7 +92,8 @@ pipeline {
                     echo "Practice Completed"
                 '''
             }
-        }   
+        }
+    }
 
     post {
         success {
@@ -108,5 +108,4 @@ pipeline {
             echo 'Pipeline finished.'
         }
     }
-
 }
