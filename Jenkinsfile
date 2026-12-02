@@ -87,4 +87,25 @@ pipeline {
             echo 'Pipeline finished.'
         }
     }
+        stage('Shell Practice') {
+        steps {
+            sh '''
+                echo "Starting Jenkins Shell Practice"
+
+                echo "Hostname:"
+                hostname
+
+                echo "Current User:"
+                whoami
+
+                echo "Python Version:"
+                python3 --version
+
+                echo "Git Version:"
+                git --version
+
+                echo "Practice Completed"
+            '''
+        }
+    }
 }
