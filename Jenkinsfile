@@ -71,7 +71,12 @@ pipeline {
                 '''
             }
         }
-
+        stage('Manual Approval') {
+            steps {
+        input message: 'Do you approve continuing the RAG pipeline?',
+              ok: 'Yes, continue'
+            }
+        }
         stage('Shell Practice') {
             steps {
                 sh '''
