@@ -1,3 +1,4 @@
+
 """Application settings loaded from environment variables."""
 
 from functools import lru_cache
@@ -21,27 +22,18 @@ class Settings(BaseSettings):
     top_k: int = 3
     similarity_threshold: float = 0.35
 
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        case_sensitive=False,
-    )
-
     # LiteLLM Gateway
     litellm_api_base: str = "http://litellm.platform.svc.cluster.local:4000"
     litellm_api_key: str = ""
     router_model: str = "qwen-local"
 
-    chunk_size: int = 500
-    chunk_overlap: int = 100
-    top_k: int = 3
-    similarity_threshold: float = 0.35
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
     )
+
+
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
