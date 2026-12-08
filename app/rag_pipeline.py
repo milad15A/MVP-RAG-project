@@ -13,7 +13,7 @@ from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
 from sentence_transformers import SentenceTransformer
-from transformers import pipeline
+from openai import OpenAI
 
 from app.config import Settings
 
@@ -62,13 +62,11 @@ class RAGPipeline:
         self.embedder = SentenceTransformer(settings.embedding_model)
         self.langchain_embeddings = SentenceTransformerEmbeddings(self.embedder)
 
-        # A small local generation model is used only after retrieval.
-        # It receives retrieved context and produces the final grounded answer.
-        self.answer_generator = pipeline(
-            "text2text-generation",
-            model=settings.answer_model,
-            tokenizer=settings.answer_model,
-            max_new_tokens=180,
+        # LiteLLM client is used for answer generation after retrieval.
+        # It routes requests to the configured model (qwen-local).
+        self.llm_client = OpenAI(
+            api_key=settings.litellm_api_key,
+            base_url=f"{settings.litellm_api_base}/v1",
         )
 
     def index_documents(self, docs_path: str | Path | None = None) -> dict:
@@ -257,32 +255,46 @@ class RAGPipeline:
             "Answer:"
         )
 
-    def _generate_answer(
-        self,
-        question: str,
-        retrieved_chunks: list[dict],
-        prompt: str,
-    ) -> str:
-        """Generate an answer while staying conservative about weak retrieval."""
 
-        if not retrieved_chunks:
-            return "I could not answer because no relevant chunks were retrieved from Qdrant."
+def _generate_answer(
+    self,
+    question: str,
+    retrieved_chunks: list[dict],
+    prompt: str,
+) -> str:
+    """Generate an answer while staying conservative about weak retrieval."""
 
-        best_score = max(chunk["score"] for chunk in retrieved_chunks)
-        if best_score < self.settings.similarity_threshold:
-            return (
-                "I could not answer confidently from the retrieved context. "
-                "The similarity scores were too low to support a grounded answer."
-            )
+    if not retrieved_chunks:
+        return "I could not answer because no relevant chunks were retrieved from Qdrant."
 
-        generation = self.answer_generator(prompt)[0]["generated_text"].strip()
-        if not generation:
-            return "I could not produce an answer from the retrieved context."
+    best_score = max(chunk["score"] for chunk in retrieved_chunks)
+    if best_score < self.settings.similarity_threshold:
+        return (
+            "I could not answer confidently from the retrieved context. "
+            "The similarity scores were too low to support a grounded answer."
+        )
 
-        if generation.lower() == question.lower():
-            return (
-                "I could not answer clearly from the retrieved context. "
-                "Please inspect the retrieved chunks directly."
-            )
+    response = self.llm_client.chat.completions.create(
+        model=self.settings.router_model,
+        messages=[
+            {
+                "role": "user",
+                "content": prompt,
+            }
+        ],
+        max_tokens=180,
+    )
 
-        return generation
+    generation = (response.choices[0].message.content or "").strip()
+
+    if not generation:
+        return "I could not produce an answer from the retrieved context."
+
+    if generation.lower() == question.lower():
+        return (
+            "I could not answer clearly from the retrieved context. "
+            "Please inspect the retrieved chunks directly."
+        )
+
+    return generation
+
