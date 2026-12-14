@@ -1,18 +1,17 @@
 """End-to-end RAG pipeline for loading, indexing, retrieving, and answering."""
 
-from __future__ import annotations
-
 from collections.abc import Iterable
 from pathlib import Path
 from uuid import uuid4
 
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
-from langchain_core.embeddings import Embeddings
 from langchain_qdrant import QdrantVectorStore
+from langchain_ollama import OllamaEmbeddings
+
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
-from sentence_transformers import SentenceTransformer
+
 from openai import OpenAI
 
 from app.config import Settings
@@ -20,23 +19,20 @@ from app.config import Settings
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".pdf"}
 
 
-class SentenceTransformerEmbeddings(Embeddings):
-    """Tiny adapter so LangChain can call sentence-transformers directly.
 
-    LangChain expects an object with ``embed_documents`` and ``embed_query``.
-    We keep the real embedding model as sentence-transformers and use this
-    adapter only so LangChain's Qdrant retrieval wrapper can call it.
+
+class RAGPipeline:
+    """A tiny, readable RAG pipeline that makes each step explicit.
+
+    Responsibilities:
+    - load local documents
+    - split documents into chunks
+    - embed chunks
+    - create and populate the Qdrant collection
+    - retrieve the top-k nearest chunks for a question
+    - build a grounded prompt
+    - generate the final answer
     """
-
-    def __init__(self, model: SentenceTransformer) -> None:
-        self.model = model
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self.model.encode(texts, normalize_embeddings=True).tolist()
-
-    def embed_query(self, text: str) -> list[float]:
-        return self.model.encode(text, normalize_embeddings=True).tolist()
-
 
 class RAGPipeline:
     """A tiny, readable RAG pipeline that makes each step explicit.
@@ -53,17 +49,17 @@ class RAGPipeline:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        # Qdrant is the persistent vector store. The client talks to the
-        # Qdrant server running in Docker via HTTP.
+
+        # Qdrant vector database
         self.qdrant = QdrantClient(url=settings.qdrant_url)
 
-        # sentence-transformers creates embeddings for both document chunks
-        # and user questions.
-        self.embedder = SentenceTransformer(settings.embedding_model)
-        self.langchain_embeddings = SentenceTransformerEmbeddings(self.embedder)
+        # Ollama embedding model
+        self.langchain_embeddings = OllamaEmbeddings(
+            model=settings.embedding_model,
+            base_url=settings.ollama_base_url,
+        )
 
-        # LiteLLM client is used for answer generation after retrieval.
-        # It routes requests to the configured model (qwen-local).
+        # LiteLLM client for answer generation
         self.llm_client = OpenAI(
             api_key=settings.litellm_api_key,
             base_url=f"{settings.litellm_api_base}/v1",
@@ -222,14 +218,20 @@ class RAGPipeline:
     def _recreate_collection(self) -> None:
         """Create a fresh Qdrant collection configured for cosine search."""
 
-        vector_size = self.embedder.get_sentence_embedding_dimension()
+        sample_embedding = self.langchain_embeddings.embed_query(
+            "RAG embedding dimension test"
+        )
+        vector_size = len(sample_embedding)
 
         if self.qdrant.collection_exists(self.settings.qdrant_collection_name):
             self.qdrant.delete_collection(self.settings.qdrant_collection_name)
 
         self.qdrant.create_collection(
             collection_name=self.settings.qdrant_collection_name,
-            vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+            vectors_config=VectorParams(
+                size=vector_size,
+                distance=Distance.COSINE,
+            ),
         )
 
     def _build_prompt(self, question: str, retrieved_chunks: list[dict]) -> str:
@@ -256,45 +258,45 @@ class RAGPipeline:
         )
 
 
-def _generate_answer(
-    self,
-    question: str,
-    retrieved_chunks: list[dict],
-    prompt: str,
-) -> str:
-    """Generate an answer while staying conservative about weak retrieval."""
+    def _generate_answer(
+        self,
+        question: str,
+        retrieved_chunks: list[dict],
+        prompt: str,
+    ) -> str:
+        """Generate an answer while staying conservative about weak retrieval."""
 
-    if not retrieved_chunks:
-        return "I could not answer because no relevant chunks were retrieved from Qdrant."
+        if not retrieved_chunks:
+            return "I could not answer because no relevant chunks were retrieved from Qdrant."
 
-    best_score = max(chunk["score"] for chunk in retrieved_chunks)
-    if best_score < self.settings.similarity_threshold:
-        return (
-            "I could not answer confidently from the retrieved context. "
-            "The similarity scores were too low to support a grounded answer."
+        best_score = max(chunk["score"] for chunk in retrieved_chunks)
+        if best_score < self.settings.similarity_threshold:
+            return (
+                "I could not answer confidently from the retrieved context. "
+                "The similarity scores were too low to support a grounded answer."
+            )
+
+        response = self.llm_client.chat.completions.create(
+            model=self.settings.router_model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ],
+            max_tokens=180,
         )
 
-    response = self.llm_client.chat.completions.create(
-        model=self.settings.router_model,
-        messages=[
-            {
-                "role": "user",
-                "content": prompt,
-            }
-        ],
-        max_tokens=180,
-    )
+        generation = (response.choices[0].message.content or "").strip()
 
-    generation = (response.choices[0].message.content or "").strip()
+        if not generation:
+            return "I could not produce an answer from the retrieved context."
 
-    if not generation:
-        return "I could not produce an answer from the retrieved context."
+        if generation.lower() == question.lower():
+            return (
+                "I could not answer clearly from the retrieved context. "
+                "Please inspect the retrieved chunks directly."
+            )
 
-    if generation.lower() == question.lower():
-        return (
-            "I could not answer clearly from the retrieved context. "
-            "Please inspect the retrieved chunks directly."
-        )
-
-    return generation
+        return generation
 
