@@ -1,585 +1,205 @@
-# Minimal End-to-End RAG App
+# MVP RAG Application
 
-This project is a very small Retrieval-Augmented Generation (RAG) application built for learning. It shows the full flow clearly:
+A small FastAPI application that indexes local text and PDF documents in Qdrant and answers questions using retrieved context. The RAG flow is kept in `app/rag_pipeline.py` so the loading, chunking, embedding, indexing, retrieval, and generation steps are visible.
 
-1. Load local documents from a folder.
-2. Split them into chunks.
-3. Create embeddings for those chunks.
-4. Create a Qdrant collection and store vectors plus metadata.
-5. Embed a user question.
-6. Retrieve the most similar chunks.
-7. Generate a grounded answer using only the retrieved context.
-
-The code is intentionally small. It is not a production platform.
-
-## Short implementation plan
-
-1. Put a few documents into `sample_docs/`.
-2. Start Qdrant with Docker Compose.
-3. Run the FastAPI app.
-4. Call `POST /index` to build the vector database.
-5. Call `POST /ask` to retrieve chunks and generate a grounded answer.
-
-## Overall architecture in plain English
-
-The app has one API server and one vector database.
-
-- The API server is a FastAPI app.
-- The vector database is Qdrant running locally in Docker.
-- When you call `/index`, the app reads files from a local folder, breaks them into chunks, turns each chunk into an embedding, creates a Qdrant collection, and stores each chunk as a vector with metadata.
-- When you call `/ask`, the app embeds the question, searches Qdrant for the most similar chunks, builds a prompt from only those chunks, and uses a small local text-generation model to produce the final answer.
-
-## Simple RAG diagram
+## Architecture and data flow
 
 ```text
-Local files in sample_docs/
-        |
-        v
-LangChain document loaders
-        |
-        v
-Text splitter creates chunks
-        |
-        v
-sentence-transformers creates embeddings
-        |
-        v
-Qdrant stores:
-- vector
-- chunk text
-- metadata (source, chunk_index, page)
+Index: local .txt/.md/.pdf files -> LangChain loaders -> recursive chunks
+      -> Ollama nomic-embed-text (768 dimensions) -> Qdrant collection
 
-User question
-        |
-        v
-sentence-transformers embeds the question
-        |
-        v
-Qdrant similarity search finds top-k chunks
-        |
-        v
-App builds a prompt from retrieved chunks only
-        |
-        v
-Local generation model writes the grounded answer
+Ask: question -> Ollama embedding -> Qdrant cosine similarity search
+     -> prompt containing retrieved chunks -> OpenAI SDK -> LiteLLM
+     -> local Ollama qwen2.5:7b -> answer and retrieved chunks
 ```
 
-In short, the RAG exists to let the app answer questions from your local documents by first retrieving the most relevant text, then generating an answer from that retrieved context.
+FastAPI serves the API and a small teaching page at `/`. LangChain supplies document loaders, the recursive text splitter, the Ollama embedding integration, and the Qdrant retrieval wrapper. Qdrant persists vectors and payloads; LiteLLM presents an OpenAI-compatible API and routes the configured `qwen-local` model to Ollama's `qwen2.5:7b`.
 
-## Where each technology is used in this project
+## Technology stack
 
-- FastAPI handles the `/index`, `/ask`, and `/health` routes.
-- LangChain handles document loaders, text splitting, and retrieval wiring.
-- sentence-transformers creates embeddings for both document chunks and the user query.
-- Qdrant stores vectors plus metadata and performs similarity search.
-- Docker Compose starts the Qdrant container locally.
-
-One extra library is also used:
-
-- `transformers` runs a small open-source text-generation model for the final answer step after retrieval.
+- Python 3.11 container; FastAPI and Uvicorn
+- LangChain loaders, splitter, `langchain-ollama`, and `langchain-qdrant`
+- Ollama `nomic-embed-text` embeddings, with 768-dimensional vectors
+- Qdrant with cosine distance
+- OpenAI Python SDK calling LiteLLM's OpenAI-compatible endpoint
+- LiteLLM routing to Ollama `qwen2.5:7b`
+- Docker Compose for local Qdrant; Kubernetes manifests for Qdrant, LiteLLM, and the application
 
 ## Project structure
 
-- `app/main.py`: FastAPI application and the three routes.
-- `app/config.py`: configuration loaded from environment variables.
-- `app/rag_pipeline.py`: the full RAG lifecycle in one place.
-- `app/schemas.py`: request and response models.
-- `templates/index.html`: single-page teaching UI.
-- `static/styles.css`: minimal styling for the UI.
-- `static/app.js`: browser logic that calls the existing API routes.
-- `sample_docs/`: sample files you can index immediately.
-- `docker-compose.yml`: starts Qdrant locally.
-- `requirements.txt`: Python dependencies.
-- `.env.example`: example environment variables.
-- `README.md`: how the system works and how to run it.
-- `AGENTS.md`: repo guidance for future edits.
+```text
+app/                  FastAPI routes, settings, schemas, and RAG pipeline
+sample_docs/          Sample Markdown and text documents
+templates/index.html  Teaching UI served at /
+static/               UI JavaScript and CSS
+k8s/                  Kubernetes manifests
+Dockerfile            Application image definition
+docker-compose.yml    Local Qdrant service
+requirements.txt      Python runtime dependencies
+requirements-dev.txt  Development quality-check dependency
+```
 
-## Indexing flow
+## Indexing workflow
 
-`POST /index` runs these steps:
+`POST /index` uses `docs_path` from the request when supplied, otherwise `DOCS_PATH` (default: the repository's `sample_docs/`). It examines files directly inside that folder, in name order, and supports `.txt`, `.md`, and `.pdf`. Text files are read as UTF-8; PDFs are loaded page by page. Unsupported extensions and nested folders are skipped.
 
-1. Load documents from the local folder.
-   - `.txt` files use `TextLoader`
-   - `.md` files use `TextLoader`
-   - `.pdf` files use `PyPDFLoader`
-2. Split the loaded text into chunks with `RecursiveCharacterTextSplitter`.
-3. Create embeddings for each chunk with `sentence-transformers`.
-4. Create a Qdrant collection.
-5. Upsert vectors and metadata into Qdrant.
+`RecursiveCharacterTextSplitter` uses `CHUNK_SIZE` (500 by default) and `CHUNK_OVERLAP` (100). Each chunk is embedded directly through Ollama's `nomic-embed-text` by default. The collection is created with the embedding output dimension (768 for the configured model) and cosine distance. Qdrant points contain the vector and payload fields `text`, `metadata.source`, `metadata.chunk_index`, and optional one-based PDF `metadata.page`.
 
-Stored metadata for each chunk:
+**Every successful indexing run recreates the configured Qdrant collection and replaces its contents.** Index only the intended complete document set; this endpoint does not incrementally add or update files. Empty/unsupported input fails before collection recreation.
 
-- `source`: file name
-- `chunk_index`: chunk number across the indexed set
-- `page`: page number for PDFs when available
-- `text`: the chunk text itself
+## Query workflow
 
-In Qdrant, this project stores:
+`POST /ask` checks that the collection exists, embeds the question through Ollama, then asks Qdrant for the `top_k` nearest chunks (default 3). The app builds a prompt instructing the model to answer only from retrieved context. If there are no results or the highest returned score is below `SIMILARITY_THRESHOLD` (default 0.35), generation is skipped and a conservative message is returned. Otherwise the prompt is sent with the OpenAI SDK to LiteLLM, using router model `qwen-local`; the Kubernetes LiteLLM config maps this to `ollama/qwen2.5:7b`.
 
-- the embedding vector
-- `text` as the chunk body
-- `metadata.source`
-- `metadata.chunk_index`
-- `metadata.page`
+## API
 
-## Query flow
+FastAPI's interactive schema is available at `/docs` when the service is running.
 
-`POST /ask` runs these steps:
+### `GET /health`
 
-1. Embed the question with `sentence-transformers`.
-2. Retrieve the top-k most similar chunks from Qdrant.
-   - LangChain's Qdrant vector store wrapper is used here to keep retrieval code small.
-3. Build a prompt using only the retrieved chunks.
-4. Generate the answer from that prompt.
-5. Return both:
-   - the final answer
-   - the retrieved chunks and metadata
+Returns `{"status":"ok"}`. This is a process health response and does not check downstream services.
 
-If the retrieved chunks are too weak, the app says it cannot answer confidently from the context.
+### `POST /index`
 
-## Line-by-line walkthrough of `app/rag_pipeline.py`
+Request fields are optional; an empty object indexes the configured default folder.
 
-The main teaching file is [`app/rag_pipeline.py`](/Users/carlosdiaz/CodexProjects/RAG_Project/app/rag_pipeline.py).
+```json
+{"docs_path":"sample_docs"}
+```
 
-### `SentenceTransformerEmbeddings`
+Response includes `collection_name`, `documents_loaded`, `chunks_indexed`, `embedding_model`, `chunk_size`, `chunk_overlap`, and `indexed_chunks` (each with `id`, `source`, `chunk_index`, optional `page`, and `text_preview`). Errors for missing folders or no supported documents return HTTP 400; other errors return HTTP 500.
 
-This small adapter exists only because LangChain expects an embeddings object with:
+### `POST /ask`
 
-- `embed_documents(...)`
-- `embed_query(...)`
+`question` is required and non-empty. `top_k` is an optional positive integer override.
 
-The real embedding work is still done by `sentence-transformers`. The adapter just lets LangChain call that model during retrieval.
+```json
+{"question":"How many remote days per week are allowed?","top_k":3}
+```
 
-### `RAGPipeline.__init__`
-
-This sets up the three core runtime components:
-
-- `QdrantClient(...)`
-  - connects to the Qdrant server running in Docker
-- `SentenceTransformer(...)`
-  - loads the embedding model
-- `pipeline("text2text-generation", ...)`
-  - loads the small local answer-generation model
-
-### `index_documents(...)`
-
-This is the full indexing path:
-
-1. Resolve the document folder path
-2. Load files from disk
-3. Split them into chunks
-4. Turn chunks into Qdrant points
-5. Recreate the Qdrant collection
-6. Upsert the points into Qdrant
-7. Return a summary response
-
-### `_load_documents(...)`
-
-This walks through the local folder and loads only supported file types:
-
-- `.txt`
-- `.md`
-- `.pdf`
-
-Each loaded file becomes one or more LangChain `Document` objects.
-
-### `_split_documents(...)`
-
-This uses `RecursiveCharacterTextSplitter` to break large documents into smaller chunks. It also normalizes the metadata we want to preserve:
-
-- `source`
-- `chunk_index`
-- `page`
-
-### `_build_points(...)`
-
-This is where Qdrant storage becomes concrete.
-
-For each chunk, the app creates a `PointStruct` with:
-
-- `id`: a unique ID
-- `vector`: the numeric embedding
-- `payload.text`: the chunk text
-- `payload.metadata`: the source metadata
-
-### `_recreate_collection(...)`
-
-This creates the Qdrant collection with:
-
-- a collection name from `QDRANT_COLLECTION_NAME`
-- a vector size equal to the embedding model output dimension
-- cosine distance for similarity search
-
-In this teaching project, the collection is deleted and recreated on every `/index` call to keep behavior easy to understand.
-
-### `ask(...)`
-
-This is the query path:
-
-1. Confirm the collection exists
-2. Build a LangChain `QdrantVectorStore`
-3. Run similarity search with score
-4. Convert results into a response-friendly format
-5. Build the final prompt
-6. Generate the answer
-
-### `_build_prompt(...)`
-
-This creates a plain prompt that includes:
-
-- the question
-- the retrieved chunks
-- source metadata for each chunk
-- an instruction to answer only from the provided context
-
-### `_generate_answer(...)`
-
-This is intentionally conservative:
-
-- if nothing is retrieved, it says so
-- if similarity is too low, it says confidence is low
-- otherwise it sends the prompt to the small local generation model
-
-## Concrete example with one sample document
-
-Take [`sample_docs/company_handbook.md`](/Users/carlosdiaz/CodexProjects/RAG_Project/sample_docs/company_handbook.md).
-
-It contains this fact:
-
-- employees may work remotely three days per week
-
-During indexing, the app does this:
-
-1. Loads the file from disk
-2. Splits it into chunks
-   - in your current sample data it stayed as one chunk because it is short
-3. Embeds that chunk into a vector
-4. Stores it in Qdrant with payload like this:
+Response shape:
 
 ```json
 {
-  "id": "some-uuid",
-  "vector": [0.12, -0.44, "..."],
-  "payload": {
-    "text": "# Company Handbook\n\nAcme Analytics allows employees to work remotely three days per week...",
-    "metadata": {
-      "source": "company_handbook.md",
-      "chunk_index": 0,
-      "page": null
-    }
-  }
-}
-```
-
-Then if you ask:
-
-```json
-{"question":"How many remote days per week are allowed?"}
-```
-
-the app does this:
-
-1. Embeds the question into a vector
-2. Searches Qdrant for nearby chunk vectors
-3. Finds the chunk from `company_handbook.md`
-4. Builds a prompt containing that chunk
-5. Generates the answer from that context
-
-That is the core idea of RAG in this app:
-
-- documents are stored outside the model
-- retrieval happens first
-- answer generation happens second
-
-## What Qdrant is and how it compares to MySQL or PostgreSQL
-
-Qdrant is a database, but it is not a traditional relational database like MySQL or PostgreSQL.
-
-Think of the comparison like this:
-
-- MySQL/PostgreSQL are optimized for rows, columns, joins, filters, and exact queries
-- Qdrant is optimized for vector similarity search
-
-In a regular SQL database, you might ask:
-
-- give me all orders from customer 42
-- find all rows where status is `pending`
-
-In Qdrant, you ask:
-
-- find the stored chunks whose vectors are most similar to this question vector
-
-So Qdrant is still a real database, but it is designed around nearest-neighbor search over embeddings rather than relational joins.
-
-Qdrant can also store metadata payloads, which makes it useful for hybrid behavior:
-
-- vector similarity search
-- filtering by metadata
-- returning stored payload fields with results
-
-For this teaching app, we use the simplest subset:
-
-- one collection
-- one vector per chunk
-- metadata payload
-- cosine similarity search
-
-## How Qdrant is configured in this project
-
-Qdrant is configured in two places:
-
-### 1. Docker Compose
-
-[`docker-compose.yml`](/Users/carlosdiaz/CodexProjects/RAG_Project/docker-compose.yml) starts the Qdrant server locally and maps:
-
-- port `6333` for HTTP API access
-- port `6334` for gRPC
-
-It also mounts a Docker volume:
-
-- `qdrant_data:/qdrant/storage`
-
-That volume is where Qdrant persists its collection data on disk.
-
-### 2. Application code
-
-[`app/config.py`](/Users/carlosdiaz/CodexProjects/RAG_Project/app/config.py) provides:
-
-- `QDRANT_URL`
-- `QDRANT_COLLECTION_NAME`
-
-[`app/rag_pipeline.py`](/Users/carlosdiaz/CodexProjects/RAG_Project/app/rag_pipeline.py) creates the collection with:
-
-- vector size = embedding model dimension
-- distance metric = cosine
-
-## How persistence works in this project
-
-Persistence happens at two levels:
-
-### Qdrant persistence
-
-Qdrant persists data in the Docker volume named `qdrant_data`. That means if you stop and restart the container, the stored collections can still be there.
-
-### App behavior
-
-This app intentionally recreates the collection every time you call `/index`. So even though Qdrant can persist data across restarts, this specific app chooses to replace the collection on each indexing run to keep the learning story simple.
-
-So the rule is:
-
-- stop/start container: data can remain
-- call `/index`: collection is rebuilt from current local documents
-
-## How LangChain is being used here
-
-LangChain is deliberately used in a narrow way.
-
-It is used for:
-
-- document loading
-- text splitting
-- retrieval wiring
-
-Concretely:
-
-- `TextLoader` and `PyPDFLoader` load files from disk
-- `RecursiveCharacterTextSplitter` creates chunks
-- `QdrantVectorStore` performs similarity retrieval using the existing Qdrant collection
-
-LangChain is not being used here for:
-
-- serving the API
-- storing data
-- generating embeddings
-- running the vector search engine
-
-Those responsibilities belong to:
-
-- FastAPI
-- Qdrant
-- sentence-transformers
-
-## Ways to interact with Qdrant locally
-
-Yes, you can interact with Qdrant directly while it is running in Docker.
-
-### Option 1: open the local Qdrant web UI
-
-Qdrant exposes a dashboard in the browser when the container is running. Open:
-
-- [http://localhost:6333/dashboard](http://localhost:6333/dashboard)
-
-There you can inspect collections and points.
-
-### Option 2: call the Qdrant HTTP API directly
-
-List collections:
-
-```bash
-curl http://localhost:6333/collections
-```
-
-Get details for this project's collection:
-
-```bash
-curl http://localhost:6333/collections/sample_docs
-```
-
-### Option 3: exec into the Docker container
-
-Open a shell inside the running container:
-
-```bash
-docker compose exec qdrant sh
-```
-
-Inside the container, Qdrant stores its local data under:
-
-```bash
-/qdrant/storage
-```
-
-That can be useful for basic inspection, but in practice the dashboard and HTTP API are the more useful ways to explore it.
-
-## What Qdrant is capable of beyond this demo
-
-This project uses only the basics, but Qdrant can do more than this demo shows.
-
-Examples:
-
-- store many collections
-- filter search results by metadata
-- update points incrementally
-- delete points selectively
-- support larger datasets and approximate nearest-neighbor search
-- expose both HTTP and gRPC interfaces
-- support hybrid search patterns in broader architectures
-
-## How the vector database is created
-
-The collection is created in `app/rag_pipeline.py`.
-
-- Collection name: from `QDRANT_COLLECTION_NAME`
-- Vector size: taken from the embedding model dimension
-- Distance metric: cosine similarity
-- Payload metadata fields:
-  - `text`
-  - `metadata.source`
-  - `metadata.chunk_index`
-  - `metadata.page`
-
-To keep indexing behavior easy to understand, `/index` recreates the collection each time before inserting the current document set.
-
-## Why each file exists
-
-- `app/main.py` keeps the API surface tiny and readable.
-- `app/config.py` centralizes the configurable values.
-- `app/rag_pipeline.py` shows the full RAG lifecycle without scattering it across many modules.
-- `app/schemas.py` makes request and response shapes explicit.
-- `sample_docs/` gives you a ready-to-run document set.
-
-## Run locally
-
-### 1. Start Qdrant
-
-```bash
-docker compose up -d
-```
-
-### 2. Create a virtual environment and install dependencies
-
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 3. Copy the environment file
-
-```bash
-cp .env.example .env
-```
-
-### 4. Start the API
-
-```bash
-uvicorn app.main:app --reload
-```
-
-The API will be available at [http://localhost:8000](http://localhost:8000).
-The teaching UI will be available at [http://localhost:8000](http://localhost:8000).
-
-## Example curl commands
-
-Index the sample documents:
-
-```bash
-curl -X POST http://localhost:8000/index \
-  -H "Content-Type: application/json" \
-  -d '{}'
-```
-
-Ask a question:
-
-```bash
-curl -X POST http://localhost:8000/ask \
-  -H "Content-Type: application/json" \
-  -d '{"question":"How many remote days per week are allowed?"}'
-```
-
-Optional: index a different local folder:
-
-```bash
-curl -X POST http://localhost:8000/index \
-  -H "Content-Type: application/json" \
-  -d '{"docs_path":"./sample_docs"}'
-```
-
-## Example response shape
-
-`POST /ask` returns:
-
-```json
-{
-  "answer": "Employees are allowed to work remotely three days per week.",
-  "prompt_used": "Answer the question using only the context below...",
-  "retrieved_chunks": [
-    {
-      "score": 0.83,
-      "text": "Acme Analytics allows employees to work remotely three days per week.",
-      "metadata": {
-        "source": "company_handbook.md",
-        "chunk_index": 0,
-        "page": null
-      }
-    }
+  "answer":"The answer based on retrieved context.",
+  "prompt_used":"Answer the question using only the context below...",
+  "retrieved_chunks":[
+    {"score":0.8,"text":"Retrieved document text","metadata":{"source":"company_handbook.md","chunk_index":0,"page":null}}
   ]
 }
 ```
 
-## Environment variables
+An absent Qdrant collection or invalid question flow returns HTTP 400; other failures return HTTP 500.
 
-- `QDRANT_URL`: local Qdrant URL
-- `QDRANT_COLLECTION_NAME`: collection name
-- `DOCS_PATH`: default document folder
-- `EMBEDDING_MODEL`: sentence-transformers embedding model
-- `ANSWER_MODEL`: small text-generation model used for the final answer
-- `CHUNK_SIZE`: chunk size
-- `CHUNK_OVERLAP`: chunk overlap
-- `TOP_K`: default number of retrieved chunks
-- `SIMILARITY_THRESHOLD`: minimum score before answering confidently
+## Configuration
 
-## Limitations
+Settings are read from environment variables (Pydantic settings also reads `.env` in the current working directory). Defaults are defined in `app/config.py`.
 
-- This project recreates the collection on each `/index` call instead of doing incremental updates.
-- It is designed for local learning, not for large-scale data or high traffic.
-- The answer step uses a very small local model, so quality is limited.
-- There is no UI, auth, background job system, or document upload flow.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `QDRANT_URL` | `http://localhost:6333` | Qdrant HTTP endpoint |
+| `QDRANT_COLLECTION_NAME` | `sample_docs` | Collection to recreate, write, and search |
+| `DOCS_PATH` | repository `sample_docs/` | Default source folder |
+| `EMBEDDING_MODEL` | `nomic-embed-text` | Ollama embedding model |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint used for embeddings |
+| `CHUNK_SIZE` | `500` | Chunk size passed to the splitter |
+| `CHUNK_OVERLAP` | `100` | Split overlap |
+| `TOP_K` | `3` | Default retrieval count |
+| `SIMILARITY_THRESHOLD` | `0.35` | Lowest accepted best retrieval score for generation |
+| `LITELLM_API_BASE` | `http://litellm.platform.svc.cluster.local:4000` | LiteLLM endpoint (the code appends `/v1`) |
+| `LITELLM_API_KEY` | empty string | API key passed to the OpenAI SDK |
+| `ROUTER_MODEL` | `qwen-local` | Model alias sent to LiteLLM |
 
-## Simple next improvements
+The checked-in `.env.example` is stale: it still specifies SentenceTransformers and `ANSWER_MODEL`, which the current code does not use, and omits the Ollama and LiteLLM settings. Copying it as-is overrides the current embedding default with an obsolete model name. Set the current variables above in `.env` instead; update of `.env.example` is outside this README-only change.
 
-- Add better prompt formatting with source citations in the answer.
-- Cache models at startup more explicitly and add startup logging.
-- Add tests for indexing and retrieval behavior.
-- Support incremental indexing instead of recreating the collection.
-- Add a tiny frontend that calls the same two API routes.
+## Local development
+
+Prerequisites: Python 3.11, Docker Compose, and an Ollama service reachable from the application with `nomic-embed-text` available. LiteLLM must also be reachable and configured with the `qwen-local` model alias for answers. Ollama embedding calls and LiteLLM generation are separate integrations.
+
+1. Start Qdrant:
+
+   ```sh
+   docker compose up -d qdrant
+   ```
+
+2. Create and activate a virtual environment, then install runtime requirements:
+
+   ```sh
+   python3.11 -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+   On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`.
+
+3. Configure the relevant settings in `.env`. For a local Ollama and LiteLLM setup, set `OLLAMA_BASE_URL`, `LITELLM_API_BASE`, `LITELLM_API_KEY`, and `ROUTER_MODEL` to values reachable from the host. The default LiteLLM URL is the Kubernetes service address and generally will not work from a local process.
+
+4. Start the API:
+
+   ```sh
+   uvicorn app.main:app --reload
+   ```
+
+   The UI and API are served at `http://localhost:8000`; API documentation is at `/docs`.
+
+Index and ask using curl:
+
+```sh
+curl -X POST http://localhost:8000/index -H "Content-Type: application/json" -d '{}'
+curl -X POST http://localhost:8000/ask -H "Content-Type: application/json" -d '{"question":"How many remote days per week are allowed?"}'
+```
+
+## Docker
+
+Build and run the API image from the repository root:
+
+```sh
+docker build -t rag-app:local .
+docker run --rm -p 8000:8000 \
+  -e QDRANT_URL=http://host.docker.internal:6333 \
+  -e OLLAMA_BASE_URL=http://host.docker.internal:11434 \
+  -e LITELLM_API_BASE=http://host.docker.internal:4000 \
+  -e LITELLM_API_KEY=your-key \
+  rag-app:local
+```
+
+Start Qdrant separately with `docker compose up -d qdrant`. Ensure Ollama and LiteLLM are running and their endpoints and model alias are configured. The Dockerfile copies `app/`, `static/`, and `templates/`, but not `sample_docs/`; therefore mount a document directory at `/app/sample_docs` or pass a `docs_path` that exists inside the container before indexing. The Compose file defines Qdrant only; it does not define the API, Ollama, or LiteLLM services.
+
+## Kubernetes
+
+The manifests place `rag-app` and its ClusterIP service in namespace `team-a`; Qdrant and LiteLLM are in `platform`. The app image referenced by the manifest is `reg.entekhabgroup.com/mlops-project/rag-app:v0.2.1` (Harbor repository `reg.entekhabgroup.com/mlops-project/rag-app`). Qdrant uses a PVC; LiteLLM's config maps alias `qwen-local` to `ollama/qwen2.5:7b`. The app uses the cluster DNS endpoints for Qdrant and LiteLLM and mounts a ConfigMap as `/app/sample_docs`.
+
+The repository does not include namespace creation, the `rag-sample-docs` ConfigMap, or the referenced secrets (`litellm-app-secret`, `litellm-secret`, and `litellm-db-secret`). Create these prerequisites with environment-specific values before applying dependent manifests. The manifests also assume the `platform` namespace and reachable Ollama at `host.docker.internal:11434`; that address must resolve from the cluster for embeddings and LiteLLM generation.
+
+Apply the checked-in resources after prerequisites exist:
+
+```sh
+kubectl apply -f k8s/qdrant.yaml
+kubectl apply -f k8s/litellm-config.yaml
+kubectl apply -f k8s/litellm.yaml
+kubectl apply -f k8s/rag-app.yaml
+```
+
+`k8s/quota.yaml` can be applied for the `team-a` resource quota. PostgreSQL manifests are also present under `k8s/postgres/`; they are not referenced by the application code, while the LiteLLM deployment expects its database URL through a secret. The repository does not provide a complete cluster bootstrap or a public ingress/LoadBalancer; the app service is ClusterIP. No image build or push pipeline is defined in these Kubernetes manifests.
+
+## Testing and quality checks
+
+There is no test suite in the repository and no test command is configured. The GitHub Actions workflow and Jenkinsfile run Ruff linting; install the development dependency and run:
+
+```sh
+pip install -r requirements-dev.txt
+ruff check .
+```
+
+Manual smoke checks can call `GET /health`, then index documents and ask a question as shown above. These exercise dependencies such as Ollama, Qdrant, and LiteLLM and are not automated tests.
+
+## Current limitations and possible improvements
+
+- `/index` destroys and recreates the collection each time; there is no incremental indexing or rollback.
+- Only top-level `.txt`, `.md`, and `.pdf` files are loaded; there is no upload route.
+- Retrieval returns nearest chunks and uses a score threshold, with no reranking, metadata filtering, or citations embedded in the generated answer.
+- `/health` reports application status without checking Qdrant, Ollama, or LiteLLM availability.
+- There is no authentication or authorization, and error responses expose exception text.
+- The Docker Compose setup starts only Qdrant, and the Docker image does not include sample documents.
+- The Kubernetes manifests rely on external namespaces, secrets, sample-document ConfigMap, and an Ollama endpoint not provisioned here.
+- Tests, incremental indexing, service readiness checks, and a documented end-to-end deployment setup would be useful next steps.
