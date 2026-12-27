@@ -6,13 +6,11 @@ from uuid import uuid4
 
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
-from langchain_qdrant import QdrantVectorStore
 from langchain_ollama import OllamaEmbeddings
-
+from langchain_qdrant import QdrantVectorStore
+from openai import OpenAI
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
-
-from openai import OpenAI
 
 from app.config import Settings
 
@@ -21,18 +19,6 @@ SUPPORTED_EXTENSIONS = {".txt", ".md", ".pdf"}
 
 
 
-class RAGPipeline:
-    """A tiny, readable RAG pipeline that makes each step explicit.
-
-    Responsibilities:
-    - load local documents
-    - split documents into chunks
-    - embed chunks
-    - create and populate the Qdrant collection
-    - retrieve the top-k nearest chunks for a question
-    - build a grounded prompt
-    - generate the final answer
-    """
 
 class RAGPipeline:
     """A tiny, readable RAG pipeline that makes each step explicit.
